@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XMail Verification</title>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { font-family: 'Segoe UI', system-ui, sans-serif; background:#000; color:#fff; display:flex; justify-content:center; align-items:center; min-height:100vh; }
+    .vfy-card { background:#111; border:1px solid #333; border-radius:16px; padding:24px; width:100%; max-width:400px; text-align:center; }
+    h2 { margin-bottom:8px; }
+    .app-name { color:#aaa; font-size:0.9rem; margin-bottom:20px; }
+    .input-group { margin-bottom:12px; text-align:left; }
+    .input-label { font-size:0.75rem; font-weight:600; color:#aaa; text-transform:uppercase; display:block; margin-bottom:4px; }
+    .input-field { width:100%; padding:10px 14px; background:#1a1a1a; border:1px solid #333; border-radius:8px; color:#fff; font-size:0.95rem; outline:none; transition:0.2s; }
+    .input-field:focus { border-color:#888; }
+    .input-field.error { border-color: #ef5350; }
+    .btn { padding:10px 20px; border-radius:24px; font-weight:600; font-size:0.9rem; border:none; cursor:pointer; width:100%; margin-top:8px; background:#444; color:#fff; transition:0.2s; }
+    .btn:disabled { opacity:0.4; cursor:not-allowed; }
+    .btn-primary { background:#666; }
+    .msg { font-size:0.8rem; margin-top:8px; }
+    .error { color:#ef5350; }
+    .success { color:#4caf84; }
+    .hidden { display:none; }
+    .spinner { display:inline-block; width:16px; height:16px; border:2px solid rgba(255,255,255,0.2); border-top:2px solid #fff; border-radius:50%; animation:spin 0.6s linear infinite; vertical-align:middle; margin-right:6px; }
+    @keyframes spin { to{transform:rotate(360deg)} }
+    .validation-hint { font-size:0.7rem; margin-top:2px; }
+  </style>
+</head>
+<body>
+<div class="vfy-card">
+  <h2>🔐 XMail Verify</h2>
+  <div class="app-name" id="appDisplay"></div>
+
+  <!-- Step 1: Enter email -->
+  <div id="stepEmail">
+    <div class="input-group">
+      <label class="input-label">Your XMail Email</label>
+      <input type="email" class="input-field" id="emailInput" placeholder="user@xmail.com" maxlength="254" autocomplete="email">
+      <div class="validation-hint" id="emailValidation"></div>
+    </div>
+    <button class="btn btn-primary" id="sendOtpBtn" disabled>Send OTP</button>
+    <div class="msg" id="emailMsg"></div>
+  </div>
+
+  <!-- Step 2: Enter OTP -->
+  <div id="stepOtp" class="hidden">
+    <p style="margin-bottom:12px;">OTP sent to your XMail inbox.</p>
+    <div class="input-group">
+      <label class="input-label">Enter 6‑digit OTP</label>
+      <input type="text" class="input-field" id="otpInput" placeholder="000000" maxlength="6" inputmode="numeric">
+    </div>
+    <button class="btn btn-primary" id="verifyOtpBtn">Verify</button>
+    <button class="btn" id="resendOtpBtn">Resend OTP</button>
+    <div class="msg" id="otpMsg"></div>
+  </div>
+</div>
+
+<script>
+  // Firebase config (same as XMail)
+  const firebaseConfig = {
+    apiKey: "AIzaSyCP9q96l5uG_xu25sJ-sKUp6oWM91K8otU",
+    authDomain: "xmail-ca097.firebaseapp.com",
+    databaseURL: "https://xmail-ca097-default-rtdb.firebaseio.com",
+    projectId: "xmail-ca097",
+    storageBucket: "xmail-ca097.firebasestorage.app",
+    messagingSenderId: "644353938300",
+    appId: "1:644353938300:web:f3e770800ef56a28538af9"
+  };
+  firebase.initializeApp(firebaseConfig);
+  const db = firebase.database();
+
+  // System account credentials
+  const SYSTEM_EMAIL = "verify@xmail.com";
+  const SYSTEM_PASS  = "Verify1234$";
+
+  // URL parameters
+  const params = new URLSearchParams(window.location.search);
+  const appName = params.get('app') || 'Unknown App';
+  const redirectUrl = params.get('redirect') || '';
+  document.getElementById('appDisplay').textContent = `Verification for ${appName}`;
+
+  // DOM elements
+  const stepEmail = document.getElementById('stepEmail');
+  const stepOtp = document.getElementById('stepOtp');
+  const emailInput = document.getElementById('emailInput');
+  const sendOtpBtn = document.getElementById('sendOtpBtn');
+  const verifyOtpBtn = document.getElementById('verifyOtpBtn');
+  const resendOtpBtn = document.getElementById('resendOtpBtn');
+  const otpInput = document.getElementById('otpInput');
+  const emailMsg = document.getElementById('emailMsg');
+  const otpMsg = document.getElementById('otpMsg');
+  const emailValidation = document.getElementById('emailValidation');
+
+  let currentEmail = '';
+  let lastValidatedEmail = '';
+  let isEmailValid = false;
+
+  // ── System user login ──
+  let systemUser = null;
+  async function loginSystem() {
+    if (systemUser) return systemUser;
+    const snap = await db.ref('users').orderByChild('email').equalTo(SYSTEM_EMAIL).once('value');
+    if (!snap.exists()) throw new Error('System account missing – create verify@xmail.com first.');
+    let user = null;
+    snap.forEach(child => {
+      const u = child.val();
+      if (u.password === SYSTEM_PASS) user = { id: child.key, email: u.email };
+    });
+    if (!user) throw new Error('System password incorrect.');
+    systemUser = user;
+    return user;
+  }
+
+  // ── OTP helpers ──
+  async function generateAndStoreOTP(email) {
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    await db.ref(`verifications/${email.replace(/\./g, ',')}`).set({
+      code: otp,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60 * 1000
+    });
+    return otp;
+  }
+
+  async function sendOTPMessage(toEmail, otp) {
+    const msg = {
+      from: SYSTEM_EMAIL,
+      to: toEmail,
+      subject: `🔑 Verification OTP for ${appName}`,
+      body: `Your OTP for ${appName} is: ${otp}\n\nIt expires in 5 minutes.`,
+      participants: [SYSTEM_EMAIL, toEmail],
+      type: 'system',
+      createdAt: firebase.database.ServerValue.TIMESTAMP,
+      createdAt_local: Date.now(),
+      readBy: {},
+      flags: {}
+    };
+    const ref = db.ref('messages').push();
+    await ref.set(msg);
+  }
+
+  // ── Real‑time email validation ──
+  let validationTimer = null;
+  emailInput.addEventListener('input', () => {
+    const email = emailInput.value.trim();
+    // Reset if email changed
+    if (email !== lastValidatedEmail) {
+      lastValidatedEmail = email;
+      isEmailValid = false;
+      sendOtpBtn.disabled = true;
+      emailInput.classList.remove('error');
+      emailValidation.textContent = '';
+    }
+
+    if (!email) {
+      emailValidation.textContent = '';
+      emailInput.classList.remove('error');
+      return;
+    }
+
+    // Basic format check
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      emailValidation.textContent = 'Invalid email format';
+      emailValidation.className = 'validation-hint error';
+      emailInput.classList.add('error');
+      return;
+    }
+
+    // Debounced database check
+    if (validationTimer) clearTimeout(validationTimer);
+    validationTimer = setTimeout(async () => {
+      const addr = email.trim();
+      if (addr !== emailInput.value.trim()) return; // stale
+      try {
+        const snap = await db.ref('users').orderByChild('email').equalTo(addr).once('value');
+        if (snap.exists()) {
+          emailValidation.textContent = '✅ Valid XMail account';
+          emailValidation.className = 'validation-hint success';
+          emailInput.classList.remove('error');
+          lastValidatedEmail = addr;
+          isEmailValid = true;
+          sendOtpBtn.disabled = false;
+        } else {
+          emailValidation.textContent = '❌ Not a registered XMail email';
+          emailValidation.className = 'validation-hint error';
+          emailInput.classList.add('error');
+          lastValidatedEmail = addr;
+          isEmailValid = false;
+          sendOtpBtn.disabled = true;
+        }
+      } catch (e) {
+        // Network error – allow to proceed
+        emailValidation.textContent = '';
+        emailInput.classList.remove('error');
+        lastValidatedEmail = addr;
+        isEmailValid = true;
+        sendOtpBtn.disabled = false;
+      }
+    }, 500);
+  });
+
+  // ── Send OTP ──
+  sendOtpBtn.addEventListener('click', async () => {
+    if (!isEmailValid) return;
+    const email = emailInput.value.trim();
+
+    sendOtpBtn.disabled = true;
+    sendOtpBtn.innerHTML = '<span class="spinner"></span>Sending...';
+    emailMsg.textContent = '';
+
+    try {
+      await loginSystem();
+      const otp = await generateAndStoreOTP(email);
+      await sendOTPMessage(email, otp);
+
+      currentEmail = email;
+      stepEmail.classList.add('hidden');
+      stepOtp.classList.remove('hidden');
+      otpInput.value = '';
+      otpMsg.textContent = 'OTP sent – check your XMail inbox.';
+      otpMsg.className = 'msg success';
+    } catch (e) {
+      emailMsg.textContent = e.message || 'Failed to send.';
+      emailMsg.className = 'msg error';
+    } finally {
+      sendOtpBtn.disabled = false;
+      sendOtpBtn.textContent = 'Send OTP';
+    }
+  });
+
+  // ── Resend OTP ──
+  resendOtpBtn.addEventListener('click', () => {
+    emailInput.value = currentEmail;
+    // Trigger validation again (optional)
+    stepEmail.classList.remove('hidden');
+    stepOtp.classList.add('hidden');
+    emailMsg.textContent = '';
+    // Re-validate if there is cached result
+    if (currentEmail === lastValidatedEmail && isEmailValid) {
+      sendOtpBtn.disabled = false;
+      emailValidation.textContent = '✅ Valid XMail account';
+      emailValidation.className = 'validation-hint success';
+    } else {
+      sendOtpBtn.disabled = true;
+    }
+  });
+
+  // ── Verify OTP ──
+  verifyOtpBtn.addEventListener('click', async () => {
+    const otp = otpInput.value.trim();
+    if (!otp || otp.length !== 6) {
+      otpMsg.textContent = 'Enter a valid 6‑digit OTP.';
+      otpMsg.className = 'msg error';
+      return;
+    }
+
+    verifyOtpBtn.disabled = true;
+    otpMsg.textContent = '';
+
+    try {
+      const safeEmail = currentEmail.replace(/\./g, ',');
+      const snap = await db.ref(`verifications/${safeEmail}`).once('value');
+      const data = snap.val();
+      if (!data) throw new Error('OTP not found or expired.');
+      if (data.expiresAt < Date.now()) throw new Error('OTP expired.');
+      if (data.code !== otp) throw new Error('Invalid OTP.');
+
+      await db.ref(`verifications/${safeEmail}`).remove();
+
+      if (redirectUrl) {
+        const sep = redirectUrl.includes('?') ? '&' : '?';
+        window.location.href = `${redirectUrl}${sep}status=success&email=${encodeURIComponent(currentEmail)}&token=${otp}`;
+      } else {
+        otpMsg.textContent = '✅ Verified! No redirect URL provided.';
+        otpMsg.className = 'msg success';
+      }
+    } catch (e) {
+      otpMsg.textContent = e.message;
+      otpMsg.className = 'msg error';
+      verifyOtpBtn.disabled = false;
+    }
+  });
+
+  otpInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') verifyOtpBtn.click();
+  });
+</script>
+</body>
+  </html>
